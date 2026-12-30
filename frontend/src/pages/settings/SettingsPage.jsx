@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import Card from '../../components/ui/Card';
 import Button from '../../components/ui/Button';
 import Input from '../../components/ui/Input';
@@ -7,42 +7,17 @@ import { useAuth } from '../../contexts/AuthContext';
 import { User, Shield, Bell, Database } from 'lucide-react';
 import logger from '../../utils/logger.js';
 
-const SettingsPage = () => {
+const SettingsPage = ({ activeTab = 'profile' }) => {
   logger.info('SettingsPage component rendered', 'SettingsPage.jsx', 'SettingsPage');
 
-  const { section } = useParams();
-  const navigate = useNavigate();
   const { user, updateProfile } = useAuth();
 
-  // Map URL section to tab ID
-  const getTabFromSection = (section) => {
-    const sectionMap = {
-      'profile': 'profile',
-      'security': 'security',
-      'notifications': 'notifications',
-      'data': 'data'
-    };
-    return sectionMap[section] || 'profile';
-  };
-
-  const [activeTab, setActiveTab] = useState(getTabFromSection(section));
   const [profile, setProfile] = useState({
     fullName: user?.full_name || '',
     email: user?.email || '',
     username: user?.username || ''
   });
   const [loading, setLoading] = useState(false);
-
-  const handleTabChange = (tabId) => {
-    setActiveTab(tabId);
-    void navigate(`/settings/${tabId}`);  };
-
-  // Update active tab when URL changes
-  useEffect(() => {
-    if (section) {
-      setActiveTab(getTabFromSection(section));
-    }
-  }, [section]);
 
   const handleProfileUpdate = async (e) => {
     e.preventDefault();
@@ -245,9 +220,10 @@ const SettingsPage = () => {
       <div className="border-b border-neutral-200">
         <nav className="flex space-x-8">
           {tabs.map((tab) => (
-            <button
+            <Link
               key={tab.id}
-              onClick={() => handleTabChange(tab.id)}
+              to={`/settings/${tab.id}`}
+              aria-current={activeTab === tab.id ? 'page' : undefined}
               className={`flex items-center px-1 py-4 border-b-2 font-medium text-sm transition-colors ${
                 activeTab === tab.id
                   ? 'border-brand-500 text-brand-600'
@@ -256,7 +232,7 @@ const SettingsPage = () => {
             >
               <tab.icon className="w-4 h-4 mr-2" />
               {tab.name}
-            </button>
+            </Link>
           ))}
         </nav>
       </div>

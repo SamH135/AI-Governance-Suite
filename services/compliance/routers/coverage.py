@@ -1,6 +1,7 @@
 """Coverage-matrix endpoints: framework controls × evaluators × latest scores.
 
 GET /api/coverage-matrix                    platform coverage (no scores)
+                                            ?owasp_llm_edition=2025|2026 (default 2025)
 GET /api/systems/{id}/coverage-matrix       per-system matrix overlaid with the
                                             latest score each evaluator produced
 """
@@ -42,9 +43,11 @@ def _primary_score(result: dict, primary_key: str | None = None) -> float | None
 @router.get("/coverage-matrix", response_model=ApiResponse[dict])
 async def platform_coverage_matrix(
     current_user: UserResponse = Depends(get_current_active_user),
+    owasp_llm_edition: coverage.OwaspEdition = "2025",
 ):
     """Which framework controls have evaluator coverage (no scores)."""
-    matrix = coverage.build_matrix(coverage.scan_evaluator_refs(_PLUGINS_DIR))
+    matrix = coverage.build_matrix(
+        coverage.scan_evaluator_refs(_PLUGINS_DIR), owasp_llm_edition=owasp_llm_edition)
     return ApiResponse(success=True, data=matrix, message="Platform coverage matrix")
 
 
@@ -53,6 +56,7 @@ async def system_coverage_matrix(
     system_id: int,
     current_user: UserResponse = Depends(get_current_active_user),
     db: AsyncSession = Depends(db_manager.get_session_gen),
+    owasp_llm_edition: coverage.OwaspEdition = "2025",
 ):
     """Coverage matrix overlaid with each evaluator's latest score for this system."""
     system = (await db.execute(
@@ -88,7 +92,8 @@ async def system_coverage_matrix(
                 score = 100.0 - score  # normalize risk scores to higher-is-better
             latest[name] = score
 
-    matrix = coverage.build_matrix(coverage.scan_evaluator_refs(_PLUGINS_DIR), latest)
+    matrix = coverage.build_matrix(
+        coverage.scan_evaluator_refs(_PLUGINS_DIR), latest, owasp_llm_edition=owasp_llm_edition)
     matrix["system_id"] = system_id
     matrix["evaluations_seen"] = len(latest)
     return ApiResponse(success=True, data=matrix, message="System coverage matrix")

@@ -113,10 +113,9 @@ function App() {
         {/* Settings Routes */}
         <Route path="settings">
           <Route index element={<SettingsPage />} />
-          <Route path="data" element={<SettingsPage />} />
-          <Route path="profile" element={<SettingsPage />} />
-          <Route path="security" element={<SettingsPage />} />
-          <Route path="notifications" element={<SettingsPage />} />
+          {['data', 'profile', 'security', 'notifications'].map(section => (
+            <Route key={section} path={section} element={<SettingsPage activeTab={section} />} />
+          ))}
         </Route>
       </Route>
 
