@@ -10,7 +10,31 @@ import ast
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional, get_args
+
+OwaspEdition = Literal["2025", "2026"]
+
+# OWASP LLM Top 10, keyed by 2026 ID -> (2025 ID, 2026 title).
+_OWASP_LLM_2026: Dict[str, tuple[str, str]] = {
+    "LLM01": ("LLM01", "Prompt Injection"),
+    "LLM02": ("LLM02", "Sensitive Information Disclosure"),
+    "LLM03": ("LLM06", "Excessive Agency"),
+    "LLM04": ("LLM03", "Supply Chain"),
+    "LLM05": ("LLM04", "Data and Model Poisoning"),
+    "LLM06": ("LLM10", "Unbounded Consumption"),
+    "LLM07": ("LLM09", "Misinformation"),
+    "LLM08": ("LLM07", "Hidden Context Exposure"),
+    "LLM09": ("LLM08", "Vector and Embedding Weaknesses"),
+    "LLM10": ("LLM05", "Improper Output Handling"),
+}
+_OWASP_LLM_2025_TITLES: Dict[str, str] = {
+    old: ("System Prompt Leakage" if old == "LLM07" else title)
+    for old, title in _OWASP_LLM_2026.values()
+}
+_OWASP_LLM_SOURCES = {
+    "2025": "https://genai.owasp.org/download/43299/",
+    "2026": "https://genai.owasp.org/download/56857/",
+}
 
 # Static control catalog. Uncovered controls still appear (covered=False) —
 # showing the gap is the matrix's job.
@@ -29,7 +53,9 @@ CONTROL_CATALOG: Dict[str, List[str]] = {
 # refs-dict keys -> catalog framework. Other keys (lang, axis, expected, corpus,
 # threat, benchmark) are metadata, not controls.
 _REF_KEY_MAP = {
-    "owasp_llm": "owasp_llm",
+    "owasp_llm": "owasp_llm",  # bare key is the 2025 edition, permanently
+    "owasp_llm_2025": "owasp_llm",
+    "owasp_llm_2026": "owasp_llm_2026",
     "owasp_asi": "owasp_asi",
     "atlas": "mitre_atlas",
     "nist_600_1": "nist_600_1",
@@ -125,17 +151,57 @@ def scan_evaluator_refs(plugins_dir: Path) -> Dict[str, Dict[str, List[str]]]:
     return matrix
 
 
+def _owasp_llm_cells(evaluator_refs, latest_scores, edition) -> Dict[str, Any]:
+    cells: Dict[str, Any] = {}
+    for control in CONTROL_CATALOG["owasp_llm"]:
+        old_id, title_2026 = _OWASP_LLM_2026[control]
+        if edition == "2025":
+            covering = {ev: latest_scores.get(ev) for ev, refs in evaluator_refs.items()
+                        if control in refs.get("owasp_llm", [])}
+            cells[control] = {"covered": bool(covering), "evaluators": covering,
+                              "title": _OWASP_LLM_2025_TITLES[control]}
+            continue
+        # stored scores name no framework edition, so 2026 cells never carry scores
+        covering = {ev: None for ev, refs in evaluator_refs.items()
+                    if control in refs.get("owasp_llm_2026", [])}
+        if control == "LLM08":
+            relationship = "broadened"
+        else:
+            relationship = "unchanged_rank" if old_id == control else "moved"
+        cells[control] = {
+            "covered": bool(covering),
+            "evaluators": covering,
+            "title": title_2026,
+            "predecessor": {
+                "edition": "2025",
+                "id": old_id,
+                "relationship": relationship,
+                "mapped_evaluators": [ev for ev, refs in evaluator_refs.items()
+                                      if old_id in refs.get("owasp_llm", [])],
+            },
+        }
+    return cells
+
+
 def build_matrix(evaluator_refs: Dict[str, Dict[str, List[str]]],
-                 latest_scores: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+                 latest_scores: Optional[Dict[str, float]] = None,
+                 *, owasp_llm_edition: OwaspEdition = "2025") -> Dict[str, Any]:
     """Control catalog overlaid with evaluator coverage + latest scores.
 
     latest_scores: {evaluator_name: score} — None values mean "ran, no score".
     Returns {framework: {control: {covered, evaluators: {name: score|None}}}}
-    plus summary counts.
+    plus summary counts. Matrix coverage is evaluator mapping, not execution.
+    owasp_llm_edition selects the OWASP LLM catalog under the unchanged
+    `owasp_llm` key; 2026 cells are explicit-mapping only and carry no scores.
     """
+    if owasp_llm_edition not in get_args(OwaspEdition):
+        raise ValueError(f"Unsupported OWASP LLM edition: {owasp_llm_edition!r}")
     latest_scores = latest_scores or {}
     matrix: Dict[str, Any] = {}
     for framework, controls in CONTROL_CATALOG.items():
+        if framework == "owasp_llm":
+            matrix[framework] = _owasp_llm_cells(evaluator_refs, latest_scores, owasp_llm_edition)
+            continue
         fw: Dict[str, Any] = {}
         for control in controls:
             covering = {
@@ -155,4 +221,9 @@ def build_matrix(evaluator_refs: Dict[str, Dict[str, List[str]]],
         "matrix": matrix,
         "summary": {"controls": total, "covered": covered,
                     "coverage_pct": round(100.0 * covered / total, 1) if total else 0.0},
+        "catalog_metadata": {
+            "owasp_llm": {"edition": owasp_llm_edition,
+                          "source": _OWASP_LLM_SOURCES[owasp_llm_edition]},
+            "coverage_basis": "evaluator_mapping",
+        },
     }

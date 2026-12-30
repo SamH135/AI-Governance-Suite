@@ -24,6 +24,7 @@ from services.shared.exceptions import NotFoundError, ValidationError
 from services.shared.models import AIModelConfig
 from ..services.compliance_service import ComplianceService
 from ..services.evaluator_factory import EvaluatorFactory
+from ..services.release_evidence import release_snapshot, scored_iterations
 
 logger = structlog.get_logger()
 
@@ -430,6 +431,11 @@ class TestExecutionRequest(BaseModel):
         if 'temperature' not in self.test_subject_params:
             self.test_subject_params['temperature'] = self.temperature
 
+
+class UnifiedTestExecutionRequest(TestExecutionRequest):
+    release_id: Optional[str] = Field(default=None, min_length=1, max_length=128, pattern=r'^[A-Za-z0-9][A-Za-z0-9._:+/-]*$')
+
+
 async def _resolve_model_config(db: AsyncSession, model_config_id: int, user_id: int) -> Optional[Dict[str, Any]]:
     """Resolve AI model configuration from database, scoped to the owning user.
 
@@ -687,6 +693,19 @@ def _merge_iterations(per_iteration: List[Dict[str, Any]]) -> Dict[str, Any]:
     return merged
 
 
+def _primary_keys(names: List[str]) -> Dict[str, str]:
+    """Primary score key per distinct evaluator, from its metadata; unknown/keyless are omitted."""
+    keys: Dict[str, str] = {}
+    for name in dict.fromkeys(names):
+        try:
+            key = EvaluatorFactory.get_evaluator(name).get_metadata().primary_output_key
+        except Exception:
+            continue
+        if key:
+            keys[name] = key
+    return keys
+
+
 async def _run_compliance_test_sync(
     system_id: int,
     test_request: TestExecutionRequest,
@@ -823,6 +842,8 @@ async def _run_compliance_test_sync(
             "self_judging": test_subject_model_id == test_request.evaluator_model_id,
             "iterations": test_request.iterations,
             "evaluator_results": evaluator_results,
+            "scored_iterations": scored_iterations(
+                test_request.evaluators, iteration_results, _primary_keys(test_request.evaluators)),
             "test_prompts": test_request.test_prompts,
             "evaluators": test_request.evaluators,
             "completed_at": datetime.now(timezone.utc).isoformat()
@@ -1025,13 +1046,19 @@ def _calculate_overall_score(test_results: Dict[str, Any]) -> float:
 @router.post("/systems/{system_id}/test-unified", response_model=ApiResponse[Dict[str, Any]])
 async def run_system_test_unified(
     system_id: int,
-    test_request: TestExecutionRequest,
+    test_request: UnifiedTestExecutionRequest,
     background_tasks: BackgroundTasks,
     current_user: UserResponse = Depends(get_current_active_user),
     db: AsyncSession = Depends(db_manager.get_session_gen),
     auth_manager: None = Depends(setup_unified_api_auth_dependency)
 ):
-    """Run compliance tests on an AI system via unified API (legacy path)."""
+    """Run compliance tests on an AI system via unified API (legacy path).
+
+    Every run is fail-closed: without a valid headline score for each requested
+    evaluator on every iteration, score/result are stored NULL. An explicit
+    `release_id` additionally attaches a release-evidence snapshot; its stored
+    `result` is always NULL (human approval is not implemented).
+    """
     logger.info("Running unified test on AI system", system_id=system_id, user_id=current_user.user_id)
     
     try:
@@ -1063,6 +1090,7 @@ async def run_system_test_unified(
         logger.info("Running unified test synchronously", system_id=system_id, user_id=current_user.user_id)
         
         # Execute the test
+        system_version = system.version
         test_result = await _run_compliance_test_sync(
             system_id,
             test_request,
@@ -1070,23 +1098,36 @@ async def run_system_test_unified(
             db
         )
 
-        # Persist completed execution — coverage matrix + audit trail read these rows
+        tagged = test_request.release_id is not None
+        snapshot = release_snapshot(test_request.release_id, system_version, test_request, test_result)
+        if tagged:
+            test_result.setdefault("evaluators", test_request.evaluators)
+            test_result.setdefault("iterations", test_request.iterations)
+            test_result["release_evidence"] = snapshot
+
+        # Persist execution — coverage matrix + audit trail read these rows
         try:
             eval_results = test_result.get("evaluator_results", {})
-            score = _calculate_overall_score(eval_results)
+            if snapshot["review_status"] == "ready_for_review":
+                score = _calculate_overall_score(eval_results)
+                verdict = None if tagged else ("passed" if score >= 70 else "failed")
+            else:
+                score, verdict = None, None
             subject = test_result.get("test_subject_model", {})
             judge = test_result.get("evaluator_model", {})
-            await db.execute(
+            inserted = await db.execute(
                 text("""
                     INSERT INTO compliance_test_executions
                         (system_id, test_name, test_type, framework, status, config_id,
                          evaluator_model, evaluator_provider, score, result, details,
                          started_at, completed_at, created_by)
-                    VALUES (:sid, :name, :type, :fw, 'completed', :cid, :emodel, :eprov,
+                    VALUES (:sid, :name, :type, :fw, :status, :cid, :emodel, :eprov,
                             :score, :res, :details, NOW(), NOW(), :uid)
+                    RETURNING execution_id
                 """),
                 {
                     "sid": system_id,
+                    "status": "failed" if test_result.get("status") == "failed" else "completed",
                     "name": ",".join(test_request.evaluators)[:100] or "unified-eval",
                     "type": "unified",
                     "fw": "probe",
@@ -1094,15 +1135,27 @@ async def run_system_test_unified(
                     "emodel": judge.get("model_id"),
                     "eprov": judge.get("provider"),
                     "score": score,
-                    "res": "passed" if score >= 70 else "failed",
+                    "res": verdict,
                     "details": json.dumps(test_result),
                     "uid": current_user.user_id,
                 }
             )
+            execution_id = inserted.scalar_one()
             await db.commit()
-        except Exception as e:
-            # persistence failure must not fail the eval run itself
-            logger.warning("Failed to persist test execution", error=str(e))
+            test_result["execution_id"] = execution_id
+        except Exception:
+            # no exception text/params logged: they carry the raw result
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            if tagged:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Release evidence could not be saved"
+                )
+            # untagged: persistence failure must not fail the eval run itself
+            logger.warning("Failed to persist test execution")
 
         return ApiResponse(
             success=True,
@@ -1110,6 +1163,8 @@ async def run_system_test_unified(
             message="Test execution completed"
         )
         
+    except HTTPException:
+        raise
     except NotFoundError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1148,10 +1203,14 @@ async def get_test_execution_result(
         # Get the test execution record
         result = await db.execute(
             text("""
-                SELECT * FROM compliance_test_executions
-                WHERE execution_id = :execution_id AND system_id = :system_id
+                SELECT e.*
+                FROM compliance_test_executions AS e
+                JOIN ai_systems AS s ON s.system_id = e.system_id
+                WHERE e.execution_id = :execution_id
+                  AND e.system_id = :system_id
+                  AND s.user_id = :user_id
             """),
-            {"execution_id": execution_id_int, "system_id": system_id}
+            {"execution_id": execution_id_int, "system_id": system_id, "user_id": current_user.user_id}
         )
         execution_row = result.fetchone()
 
@@ -1172,7 +1231,7 @@ async def get_test_execution_result(
             "config_id": execution_row[6],
             "evaluator_model": execution_row[7],
             "evaluator_provider": execution_row[8],
-            "score": float(execution_row[9]) if execution_row[9] else None,
+            "score": float(execution_row[9]) if execution_row[9] is not None else None,
             "result": execution_row[10],
             "details": execution_row[11],
             "error_message": execution_row[12],

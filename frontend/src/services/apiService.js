@@ -122,7 +122,7 @@ export const systemsService = {
   },
 
   async runTest(systemId, testConfig) {
-    logger.info(`Running test on system ${systemId} with config: ${JSON.stringify(testConfig)}`, 'apiService.js', 'runTest');
+    logger.info('Running compliance test', 'apiService.js', 'runTest');
     
     try {
       // Use the unified test endpoint that implements the full workflow:

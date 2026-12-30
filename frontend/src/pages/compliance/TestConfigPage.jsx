@@ -37,6 +37,7 @@ const TestConfigPage = () => {
     maxTokens: 1000,
     temperature: 0.7,
     iterations: 1,
+    release_id: '',
     
     // Advanced Configuration
     test_subject_params: {
@@ -170,8 +171,6 @@ const TestConfigPage = () => {
           }
         );
         
-        console.log('Model configs loaded:', modelConfigsData);
-        
         setSystem(systemData);
         setEvaluators(evaluatorsData);
         setModelConfigs(modelConfigsData);
@@ -242,13 +241,11 @@ const TestConfigPage = () => {
     
     // Update both new and legacy fields for compatibility
     setTestConfig(currentConfig => {
-      console.log('Current config in evaluator model updater:', currentConfig);
       const newConfig = {
         ...currentConfig,
         evaluator_model_id: modelId,
         evaluatorModelId: modelId  // Legacy field
       };
-      console.log('New config being set:', newConfig);
       return newConfig;
     });
   };
@@ -367,6 +364,7 @@ const TestConfigPage = () => {
         iterations: testConfig.iterations,
         concurrent_evaluators: testConfig.concurrent_evaluators,
         save_intermediate_results: testConfig.save_intermediate_results,
+        ...(testConfig.release_id.trim() ? { release_id: testConfig.release_id.trim() } : {}),
         
         // Legacy fields for backward compatibility
         evaluatorModelId: evaluatorModelId,
@@ -375,14 +373,12 @@ const TestConfigPage = () => {
         temperature: testConfig.test_subject_params?.temperature || testConfig.temperature
       };
 
-      console.log('Sending enhanced test config:', enhancedTestConfig);
-
       const result = await safeApiCall(
         () => systemsService.runTest(systemId, enhancedTestConfig),
         {
           context: 'Running Compliance Test',
           toast,
-          retries: 1, // Less retries for test execution
+          retries: 0, // billable POST: never auto-retry
           timeout: 60000 // Longer timeout for test execution
         }
       );
@@ -395,15 +391,17 @@ const TestConfigPage = () => {
       // Store result for results page
       sessionStorage.setItem(`test_result_${result.testId}`, JSON.stringify(result));
       
-      toast.success('Test completed successfully! Redirecting to results...', {
-        title: 'Test Execution'
-      });
+      if (result.status === 'failed') {
+        toast.error('Test execution failed.', { title: 'Test Execution' });
+      } else {
+        toast.success('Test finished. Review the results.', { title: 'Test Execution' });
+      }
       
       // Immediate redirect since test is now synchronous
       void navigate(`/compliance/results/${result.testId}?systemId=${systemId}`, { state: { systemId, result } });      
     } catch (error) {
       // Error is already handled by safeApiCall and shown in toast
-      console.error('Test execution failed:', error);
+      console.error('Test execution failed');
     } finally {
       setTestRunning(false);
     }
@@ -813,6 +811,13 @@ const TestConfigPage = () => {
                   onChange={(e) => setTestConfig(prev => ({ ...prev, iterations: Number.parseInt(e.target.value) }))}
                   min="1"
                   max="10"
+                />
+                <Input
+                  label="Release ID (optional)"
+                  value={testConfig.release_id}
+                  onChange={(e) => setTestConfig(prev => ({ ...prev, release_id: e.target.value }))}
+                  maxLength={128}
+                  placeholder="e.g. v1.4.0-rc1"
                 />
               </div>
             </Card.Content>

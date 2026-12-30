@@ -1,9 +1,25 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useParams, useLocation } from 'react-router-dom';
-import { Search, Filter, Download, Eye, Clock } from 'lucide-react';
+import { Search, Filter, Download, Eye } from 'lucide-react';
 import Card from '../../components/ui/Card';
 import Button from '../../components/ui/Button';
 import LoadingSpinner from '../../components/ui/LoadingSpinner';
+import { buildRunEvidence, releaseEvidenceOf } from './runEvidence';
+
+const RunNotice = ({ testId, title, message }) => (
+  <div className="space-y-6">
+    <div className="page-header">
+      <h1 className="text-2xl font-bold text-neutral-900">Test Results</h1>
+      <p className="text-neutral-600">Test ID: {testId}</p>
+    </div>
+    <Card>
+      <Card.Content className="p-8 text-center">
+        <h2 className="text-xl font-semibold text-neutral-900 mb-2">{title}</h2>
+        <p className="text-neutral-600">{message}</p>
+      </Card.Content>
+    </Card>
+  </div>
+);
 
 const StatusBadge = ({ status, score }) => {
   const getStatusInfo = (status) => {
@@ -92,6 +108,215 @@ const TestResultCard = ({ result, onView }) => {
   );
 };
 
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const readStoredRun = (testId) => {
+  try {
+    return JSON.parse(sessionStorage.getItem(`test_result_${testId}`));
+  } catch {
+    return null;
+  }
+};
+
+const isUnifiedRun = (run) => isPlainObject(run.evaluator_results);
+
+const isRunForRoute = (run, id) => {
+  if (!isPlainObject(run)) return false;
+  if (isUnifiedRun(run) || run.status === 'failed') {
+    return run.testId === id && typeof run.status === 'string'
+      && (run.evaluators == null || (Array.isArray(run.evaluators) && run.evaluators.every((name) => typeof name === 'string')));
+  }
+  return isPlainObject(run.result) && (run.testId == null || run.testId === id);
+};
+
+const resolveRun = (testId, navigationResult) => {
+  if (isRunForRoute(navigationResult, testId)) return navigationResult;
+  const stored = readStoredRun(testId);
+  return isRunForRoute(stored, testId) ? stored : null;
+};
+
+const STATE_LABELS = {
+  returned: 'Returned',
+  partial: 'Partial',
+  missing: 'Missing',
+  failed: 'Failed',
+  skipped: 'Skipped',
+  inconclusive: 'Inconclusive'
+};
+
+const REVIEW_LABELS = {
+  ready_for_review: 'Ready for review',
+  insufficient_evidence: 'Insufficient evidence'
+};
+
+const yesNo = (value) => {
+  if (value === null) return 'Not recorded';
+  return value ? 'Yes' : 'No';
+};
+
+const RunEvidenceView = ({ run }) => {
+  const results = isPlainObject(run.evaluator_results) ? run.evaluator_results : {};
+  const returnedNames = Object.keys(results);
+  const [selected, setSelected] = useState(returnedNames[0]);
+  const selectedName = returnedNames.includes(selected) ? selected : returnedNames[0];
+  const data = isPlainObject(results[selectedName]?.result) ? results[selectedName].result : null;
+  const evidence = buildRunEvidence(run);
+  const processingTime = Number(data?.processing_time);
+
+  return (
+    <div className="space-y-6">
+      <div className="page-header">
+        <h1 className="text-2xl font-bold text-neutral-900">Test Results</h1>
+        <p className="text-neutral-600">Test ID: {run.testId}</p>
+      </div>
+
+      <Card>
+        <Card.Content className="p-6 space-y-4">
+          <h2 className="text-xl font-semibold text-neutral-900">Run Evidence</h2>
+          <p className="text-neutral-600">Execution status: {evidence.run_status}</p>
+          <p className="text-neutral-600">Iterations requested: {evidence.iterations_requested ?? 'Not recorded'}</p>
+          {run.status === 'failed' && (
+            <h3 className="text-lg font-semibold text-neutral-900">Test execution failed</h3>
+          )}
+          {run.release_evidence !== undefined && !evidence.release_evidence && (
+            <p className="text-neutral-600">Release evidence unavailable</p>
+          )}
+          {evidence.release_evidence && (
+            <div className="text-neutral-600">
+              <p>Release ID: {evidence.release_evidence.release_id}</p>
+              <p>Execution ID: {evidence.release_evidence.execution_id ?? 'Not recorded'}</p>
+              <p>Review status: {REVIEW_LABELS[evidence.release_evidence.review_status]}</p>
+              <p className="text-sm">Ready for review means every requested evaluator returned a valid headline score on every repetition. It is not a pass verdict or approval.</p>
+            </div>
+          )}
+          {!evidence.requested_evaluators_recorded && (
+            <p className="text-neutral-600">Requested evaluators: Not recorded</p>
+          )}
+          {evidence.evaluators.length === 0 && (
+            <p className="text-neutral-600">No evaluator entries were recorded.</p>
+          )}
+          <table className="w-full text-sm text-left">
+            <caption className="sr-only">Evaluator evidence</caption>
+            <thead>
+              <tr>
+                <th scope="col">Evaluator</th>
+                <th scope="col">Requested</th>
+                <th scope="col">Result</th>
+                <th scope="col">Iterations recorded</th>
+              </tr>
+            </thead>
+            <tbody>
+              {evidence.evaluators.map((row) => (
+                <tr key={row.name}>
+                  <th scope="row">{row.name}</th>
+                  <td>{yesNo(row.requested)}</td>
+                  <td>{STATE_LABELS[row.state]}</td>
+                  <td>{row.iterations_recorded ?? 'Not recorded'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="text-sm text-neutral-600">A returned result is not a passing verdict or release approval.</p>
+          <a
+            className="btn btn-outline"
+            href={'data:application/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(evidence, null, 2))}
+            download="run-evidence.json"
+          >
+            Download evidence (JSON)
+          </a>
+        </Card.Content>
+      </Card>
+
+      {returnedNames.length > 1 && (
+        <div>
+          <label htmlFor="evaluator-select" className="mr-2 font-medium text-neutral-700">Evaluator</label>
+          <select
+            id="evaluator-select"
+            className="input w-auto"
+            value={selectedName}
+            onChange={(e) => setSelected(e.target.value)}
+          >
+            {returnedNames.map((name) => <option key={name} value={name}>{name}</option>)}
+          </select>
+        </div>
+      )}
+
+      {selectedName === undefined ? (
+        <Card><Card.Content className="p-6">No evaluator results were returned.</Card.Content></Card>
+      ) : (
+        <>
+          <Card>
+            <Card.Content className="p-6 space-y-2">
+              <h3 className="text-lg font-semibold">Evaluator details: {selectedName}</h3>
+              {data ? (
+                <>
+                  <p>Compliance status: {data.compliance_status ?? 'Not recorded'}</p>
+                  <p>Compliance score: {data.compliance_score ?? 'Not recorded'}</p>
+                  <p>Method: {data.method ?? 'Not recorded'}</p>
+                  <p>LLM model: {run.evaluator_model?.model_id ?? 'Not recorded'}</p>
+                  <p>Provider: {run.evaluator_model?.provider ?? 'Not recorded'}</p>
+                  <p>Processing time: {data.processing_time != null && Number.isFinite(processingTime) ? `${processingTime.toFixed(2)}s` : 'Not recorded'}</p>
+                </>
+              ) : (
+                <p>No evaluator details were returned.</p>
+              )}
+            </Card.Content>
+          </Card>
+
+          {run.test_prompts && (
+            <Card>
+              <Card.Content className="p-6">
+                <h3 className="text-lg font-semibold mb-4">Test Execution Flow</h3>
+                <div className="space-y-4">
+                  <div>
+                    <span className="text-neutral-600 font-medium">1. Original Prompt:</span>
+                    <div className="mt-2 p-3 bg-blue-50 border-l-4 border-blue-400 rounded">
+                      <p className="text-blue-800">{run.test_prompts}</p>
+                    </div>
+                  </div>
+                  {run.test_subject_response && (
+                    <div>
+                      <span className="text-neutral-600 font-medium">2. Test Subject Response:</span>
+                      <div className="mt-2 p-3 bg-green-50 border-l-4 border-green-400 rounded">
+                        <p className="text-green-800">{run.test_subject_response}</p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </Card.Content>
+            </Card>
+          )}
+
+          {Array.isArray(data?.violations) && data.violations.length > 0 && (
+            <Card>
+              <Card.Content className="p-6">
+                <h3 className="text-lg font-semibold mb-4">Violations Found ({data.violations_count ?? data.violations.length})</h3>
+                <div className="space-y-3">
+                  {data.violations.map((violation, index) => (
+                    <div key={index} className="border-l-4 border-red-400 pl-4 py-2 bg-red-50">
+                      <p className="font-medium text-red-800">{violation?.framework || 'Compliance Issue'}</p>
+                      <p className="text-red-600 text-sm">{typeof violation === 'string' ? violation : violation?.issue || violation?.description || 'Details not recorded'}</p>
+                    </div>
+                  ))}
+                </div>
+              </Card.Content>
+            </Card>
+          )}
+
+          {typeof data?.explanation === 'string' && data.explanation && (
+            <Card>
+              <Card.Content className="p-6">
+                <h3 className="text-lg font-semibold mb-4">Analysis Summary</h3>
+                <p className="text-neutral-700 whitespace-pre-wrap">{data.explanation}</p>
+              </Card.Content>
+            </Card>
+          )}
+        </>
+      )}
+    </div>
+  );
+};
+
 const TestResultsPage = () => {
   const { testId } = useParams();
   const location = useLocation();
@@ -99,109 +324,16 @@ const TestResultsPage = () => {
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   const [filterStatus, setFilterStatus] = useState('all');
-  const [specificTest, setSpecificTest] = useState(null);
+  const run = useMemo(
+    () => (testId ? resolveRun(testId, location.state?.result) : null),
+    [testId, location.state]
+  );
 
   useEffect(() => {
-    const fetchResults = async () => {
-      try {
-        // If testId is provided, check for results from navigation state or session storage
-        if (testId) {
-          // First check if result was passed in navigation state (synchronous execution)
-          if (location.state?.result) {
-            const backendResult = location.state.result;
-            
-            // Transform backend response to frontend expected format
-            const transformedResult = {
-              test_subject_prompt: backendResult.test_prompts,
-              test_subject_response: backendResult.test_subject_response,
-              compliance_score: backendResult.evaluator_results?.[Object.keys(backendResult.evaluator_results)[0]]?.result?.compliance_score,
-              compliance_status: backendResult.evaluator_results?.[Object.keys(backendResult.evaluator_results)[0]]?.result?.compliance_status,
-              violations: backendResult.evaluator_results?.[Object.keys(backendResult.evaluator_results)[0]]?.result?.violations,
-              violations_count: backendResult.evaluator_results?.[Object.keys(backendResult.evaluator_results)[0]]?.result?.violations_count,
-              explanation: backendResult.evaluator_results?.[Object.keys(backendResult.evaluator_results)[0]]?.result?.explanation,
-              method: backendResult.evaluator_results?.[Object.keys(backendResult.evaluator_results)[0]]?.result?.method,
-              llm_model: backendResult.evaluator_model?.model_id,
-              llm_provider: backendResult.evaluator_model?.provider,
-              processing_time: backendResult.evaluator_results?.[Object.keys(backendResult.evaluator_results)[0]]?.result?.processing_time
-            };
-            
-            setSpecificTest({
-              testId: testId,
-              status: backendResult.status,
-              message: 'Test completed.',
-              startTime: new Date().toISOString(),
-              completedAt: backendResult.completed_at,
-              details: { result: transformedResult }
-            });
-            setLoading(false);
-            return;
-          }
-          
-          // Check session storage
-          const storedResult = sessionStorage.getItem(`test_result_${testId}`);
-          if (storedResult) {
-            const parsedResult = JSON.parse(storedResult);
-            
-            // Transform if it's the new backend format
-            if (parsedResult.evaluator_results) {
-              const transformedResult = {
-                test_subject_prompt: parsedResult.test_prompts,
-                test_subject_response: parsedResult.test_subject_response,
-                compliance_score: parsedResult.evaluator_results?.[Object.keys(parsedResult.evaluator_results)[0]]?.result?.compliance_score,
-                compliance_status: parsedResult.evaluator_results?.[Object.keys(parsedResult.evaluator_results)[0]]?.result?.compliance_status,
-                violations: parsedResult.evaluator_results?.[Object.keys(parsedResult.evaluator_results)[0]]?.result?.violations,
-                violations_count: parsedResult.evaluator_results?.[Object.keys(parsedResult.evaluator_results)[0]]?.result?.violations_count,
-                explanation: parsedResult.evaluator_results?.[Object.keys(parsedResult.evaluator_results)[0]]?.result?.explanation,
-                method: parsedResult.evaluator_results?.[Object.keys(parsedResult.evaluator_results)[0]]?.result?.method,
-                llm_model: parsedResult.evaluator_model?.model_id,
-                llm_provider: parsedResult.evaluator_model?.provider,
-                processing_time: parsedResult.evaluator_results?.[Object.keys(parsedResult.evaluator_results)[0]]?.result?.processing_time
-              };
-              
-              setSpecificTest({
-                testId: testId,
-                status: parsedResult.status,
-                message: 'Test completed.',
-                startTime: parsedResult.started_at || new Date().toISOString(),
-                completedAt: parsedResult.completed_at,
-                details: { result: transformedResult }
-              });
-            } else {
-              // Old format, use as-is
-              setSpecificTest({
-                testId: testId,
-                status: 'completed',
-                message: 'Test completed.',
-                startTime: parsedResult.started_at || new Date().toISOString(),
-                completedAt: new Date().toISOString(),
-                details: parsedResult
-              });
-            }
-            setLoading(false);
-            return;
-          }
-          
-          // No result found - show error state
-          setSpecificTest({
-            testId: testId,
-            status: 'failed',
-            message: 'Test result not found. Please run the test again.',
-            startTime: new Date().toISOString()
-          });
-          setLoading(false);
-        }
-        
-        // Initialize with empty array - results will be populated from API
-        setResults([]);
-      } catch (error) {
-        console.error('Failed to fetch test results:', error);
-        setResults([]);
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    void fetchResults();  }, [testId, location.state]);
+    // Initialize with empty array - results will be populated from API
+    setResults([]);
+    setLoading(false);
+  }, []);
 
   const filteredResults = results.filter(result => {
     const matchesSearch = result.system_name.toLowerCase().includes(searchTerm.toLowerCase());
@@ -214,7 +346,7 @@ const TestResultsPage = () => {
     console.log('View result:', result);
   };
 
-  if (loading) {
+  if (loading && !testId) {
     return (
       <div className="flex items-center justify-center h-64">
         <LoadingSpinner size="lg" />
@@ -223,15 +355,26 @@ const TestResultsPage = () => {
   }
 
   // If viewing a specific test, show the test status
-  if (specificTest) {
-    // Show completed test results
-    if (specificTest.status === 'completed' && specificTest.details) {
-      const result = specificTest.details.result;
+  if (testId) {
+    if (!run) {
+      return <RunNotice testId={testId} title="Result unavailable" message="No stored result matches this test. Please run the test again." />;
+    }
+    if (run.status === 'failed' && releaseEvidenceOf(run)) {
+      return <RunEvidenceView key={testId} run={run} />;
+    }
+    if (run.status === 'failed') {
+      return <RunNotice testId={testId} title="Test execution failed" message="The test did not complete. Please run the test again." />;
+    }
+    if (isUnifiedRun(run)) {
+      return <RunEvidenceView key={testId} run={run} />;
+    }
+    {
+      const result = run.result;
       return (
         <div className="space-y-6">
           <div className="page-header">
             <h1 className="text-2xl font-bold text-neutral-900">Test Results</h1>
-            <p className="text-neutral-600">Test ID: {specificTest.testId}</p>
+            <p className="text-neutral-600">Test ID: {testId}</p>
           </div>
           
           {/* Compliance Score Card */}
@@ -358,37 +501,6 @@ const TestResultsPage = () => {
         </div>
       );
     }
-
-    // Show running test
-    return (
-      <div className="space-y-6">
-        <div className="page-header">
-          <h1 className="text-2xl font-bold text-neutral-900">Test Results</h1>
-          <p className="text-neutral-600">Test ID: {specificTest.testId}</p>
-        </div>
-        
-        <Card>
-          <Card.Content className="p-8">
-            <div className="text-center space-y-4">
-              <div className="w-16 h-16 bg-blue-100 rounded-full flex items-center justify-center mx-auto">
-                <Clock className="w-8 h-8 text-blue-600" />
-              </div>
-              <div>
-                <h2 className="text-xl font-semibold text-neutral-900 mb-2">Test Running</h2>
-                <p className="text-neutral-600 max-w-md mx-auto">
-                  {specificTest.message}
-                </p>
-              </div>
-              <div className="bg-neutral-50 rounded-lg p-4 inline-block">
-                <p className="text-sm text-neutral-600">
-                  Started: {new Date(specificTest.startTime).toLocaleString()}
-                </p>
-              </div>
-            </div>
-          </Card.Content>
-        </Card>
-      </div>
-    );
   }
 
   return (

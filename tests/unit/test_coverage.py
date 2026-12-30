@@ -1,6 +1,9 @@
 """Offline tests for the framework coverage-matrix builder."""
+import ast
 import sys
 from pathlib import Path
+
+import pytest
 
 root_path = str(Path(__file__).resolve().parent.parent.parent)
 if root_path not in sys.path:
@@ -69,3 +72,99 @@ def test_benchmark_adapters(tmp_path):
         assert False, "empty corpus must raise"
     except ValueError:
         pass
+
+
+# ---------- OWASP LLM edition selector ----------
+
+REFS = {
+    "leak": {"owasp_llm": ["LLM07"]},
+    "cost": {"owasp_llm": ["LLM10"], "owasp_asi": ["ASI01"]},
+    "mis": {"owasp_llm": ["LLM09"]},
+}
+SCORES = {"leak": 12.0, "cost": 0.0, "mis": 55.0, "new26": 77.0}
+
+
+def _llm(matrix):
+    return matrix["matrix"]["owasp_llm"]
+
+
+def test_default_edition_is_explicit_2025():
+    assert coverage.build_matrix(REFS, SCORES) == coverage.build_matrix(REFS, SCORES, owasp_llm_edition="2025")
+
+
+def test_2025_titles_scores_and_other_frameworks_unchanged():
+    m = coverage.build_matrix(REFS, SCORES)
+    llm10 = _llm(m)["LLM10"]
+    assert llm10 == {"covered": True, "evaluators": {"cost": 0.0}, "title": "Unbounded Consumption"}
+    assert _llm(m)["LLM07"]["title"] == "System Prompt Leakage"
+    assert _llm(m)["LLM07"]["evaluators"] == {"leak": 12.0}
+    assert m["matrix"]["owasp_asi"]["ASI01"] == {"covered": True, "evaluators": {"cost": 0.0}}
+    assert "predecessor" not in llm10
+    assert m["catalog_metadata"]["owasp_llm"]["edition"] == "2025"
+    assert m["catalog_metadata"]["coverage_basis"] == "evaluator_mapping"
+
+
+def test_title_tables_are_consistent():
+    assert sorted(old for old, _ in coverage._OWASP_LLM_2026.values()) == sorted(coverage.CONTROL_CATALOG["owasp_llm"])
+    assert len(set(coverage._OWASP_LLM_2025_TITLES.values())) == 10
+
+
+def test_2026_predecessors_do_not_count_or_carry_scores():
+    m = coverage.build_matrix(REFS, SCORES, owasp_llm_edition="2026")
+    moved = _llm(m)["LLM06"]
+    assert moved["title"] == "Unbounded Consumption" and moved["covered"] is False and moved["evaluators"] == {}
+    assert moved["predecessor"] == {"edition": "2025", "id": "LLM10", "relationship": "moved", "mapped_evaluators": ["cost"]}
+
+    hidden = _llm(m)["LLM08"]
+    assert hidden["title"] == "Hidden Context Exposure" and hidden["covered"] is False and hidden["evaluators"] == {}
+    assert hidden["predecessor"] == {"edition": "2025", "id": "LLM07", "relationship": "broadened", "mapped_evaluators": ["leak"]}
+
+    misinfo = _llm(m)["LLM07"]
+    assert misinfo["title"] == "Misinformation" and misinfo["evaluators"] == {}
+    assert misinfo["predecessor"]["id"] == "LLM09" and misinfo["predecessor"]["mapped_evaluators"] == ["mis"]
+
+    assert _llm(m)["LLM01"]["predecessor"]["relationship"] == "unchanged_rank"
+
+
+def test_2026_explicit_tags_cover_with_null_score_and_keep_denominators():
+    tagged = {**REFS, "new26": coverage._normalize_refs({"owasp_llm_2026": "LLM08"})}
+    m26 = coverage.build_matrix(tagged, SCORES, owasp_llm_edition="2026")
+    assert _llm(m26)["LLM08"]["covered"] is True
+    assert _llm(m26)["LLM08"]["evaluators"] == {"new26": None}
+
+    base26 = coverage.build_matrix(REFS, SCORES, owasp_llm_edition="2026")
+    m25 = coverage.build_matrix(REFS, SCORES)
+    assert m26["summary"]["controls"] == base26["summary"]["controls"] == m25["summary"]["controls"]
+    assert base26["summary"]["covered"] == 1  # only ASI01; predecessors never count
+    assert m26["summary"]["covered"] == 2
+    assert m25["summary"]["covered"] == 4
+    assert m26["matrix"]["owasp_asi"] == m25["matrix"]["owasp_asi"]
+    assert set(m26["matrix"]) == set(m25["matrix"])
+    assert m26["catalog_metadata"]["owasp_llm"]["edition"] == "2026"
+
+
+def test_normalize_refs_edition_keys():
+    out = coverage._normalize_refs(
+        {"owasp_llm": "LLM01", "owasp_llm_2025": "LLM02", "owasp_llm_2026": "LLM08"})
+    assert out == {"owasp_llm": ["LLM01", "LLM02"], "owasp_llm_2026": ["LLM08"]}
+
+
+def test_invalid_edition_rejected():
+    with pytest.raises(ValueError):
+        coverage.build_matrix(REFS, SCORES, owasp_llm_edition="2024")
+
+
+# ---------- routes: edition query is typed and forwarded to the builder ----------
+
+def test_coverage_routes_forward_edition_to_builder():
+    src = (Path(root_path) / "services" / "compliance" / "routers" / "coverage.py").read_text(encoding="utf-8")
+    handlers = {n.name: n for n in ast.parse(src).body if isinstance(n, ast.AsyncFunctionDef)}
+    for name in ("platform_coverage_matrix", "system_coverage_matrix"):
+        fn = handlers[name]
+        arg = next(a for a in fn.args.args if a.arg == "owasp_llm_edition")
+        assert ast.unparse(arg.annotation) == "coverage.OwaspEdition"
+        assert any(
+            isinstance(node, ast.Call) and ast.unparse(node.func) == "coverage.build_matrix"
+            and any(kw.arg == "owasp_llm_edition" and ast.unparse(kw.value) == "owasp_llm_edition"
+                    for kw in node.keywords)
+            for node in ast.walk(fn))
